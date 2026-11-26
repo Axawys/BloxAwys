@@ -118,30 +118,42 @@ class AppSettings {
     this.theme = AppTheme.system,
     this.antiAfk = const AntiAfkSettings(),
     this.macros = const MacroSettings(),
+    this.extendedLogging = false,
+    this.showRobloxMetrics = true,
   });
 
   final AppTheme theme;
   final AntiAfkSettings antiAfk;
   final MacroSettings macros;
+  final bool extendedLogging;
+  final bool showRobloxMetrics;
 
   AppSettings copyWith({
     AppTheme? theme,
     AntiAfkSettings? antiAfk,
     MacroSettings? macros,
+    bool? extendedLogging,
+    bool? showRobloxMetrics,
   }) => AppSettings(
     theme: theme ?? this.theme,
     antiAfk: antiAfk ?? this.antiAfk,
     macros: macros ?? this.macros,
+    extendedLogging: extendedLogging ?? this.extendedLogging,
+    showRobloxMetrics: showRobloxMetrics ?? this.showRobloxMetrics,
   );
 
   Map<String, dynamic> toJson() => {
     'theme': theme.name,
     'antiAfk': antiAfk.toJson(),
     'macros': macros.toJson(),
+    'extendedLogging': extendedLogging,
+    'showRobloxMetrics': showRobloxMetrics,
   };
 
   factory AppSettings.fromJson(Map<String, dynamic> json) => AppSettings(
     theme: AppTheme.values.asNameMap()[json['theme']] ?? AppTheme.system,
+    extendedLogging: json['extendedLogging'] == true,
+    showRobloxMetrics: json['showRobloxMetrics'] != false,
     antiAfk: json['antiAfk'] is Map<String, dynamic>
         ? AntiAfkSettings.fromJson(json['antiAfk'] as Map<String, dynamic>)
         : const AntiAfkSettings(),

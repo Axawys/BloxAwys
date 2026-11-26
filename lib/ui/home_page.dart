@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 
@@ -6,7 +7,10 @@ import '../app_controller.dart';
 import '../models/account.dart';
 import '../models/macro.dart';
 import '../services/multi_instance.dart';
+import '../services/logger.dart';
+import '../services/roblox_api.dart';
 import '../services/roblox_launcher.dart';
+import '../services/roblox_metrics.dart';
 import 'login_page.dart';
 import 'macros_page.dart';
 import 'settings_page.dart';
@@ -24,18 +28,35 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   final _selected = <int>{};
   final _placeController = TextEditingController();
+  final _metrics = RobloxMetricsMonitor();
   bool _macrosWereRunning = false;
+  bool _routeVisible = false;
 
   AppController get _c => widget.controller;
+
+  bool get _showMetrics => Platform.isWindows && _c.settings.showRobloxMetrics;
 
   @override
   void initState() {
     super.initState();
     _c.macroPlayer.addListener(_onPlayerChanged);
+    _c.addListener(_syncMetrics);
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _routeVisible = TickerMode.valuesOf(context).enabled;
+    _syncMetrics();
+  }
+
+  void _syncMetrics() =>
+      _metrics.setActive(_showMetrics && _routeVisible && _c.loaded);
+
+  @override
   void dispose() {
+    _c.removeListener(_syncMetrics);
+    _metrics.dispose();
     _c.macroPlayer.removeListener(_onPlayerChanged);
     _placeController.dispose();
     super.dispose();
@@ -67,14 +88,16 @@ class _HomePageState extends State<HomePage> {
 
   /// Вход → сохранение → сразу запуск под этим аккаунтом.
   Future<void> _loginAndLaunch() async {
-    final cookie = await LoginPage.open(context);
+    final operation = AppLogger.newOperation();
+    final cookie = await LoginPage.open(context, operation, _c.log);
     if (cookie == null || !mounted) return;
     try {
-      final account = await _c.addFromCookie(cookie);
+      final account = await _c.addFromCookie(cookie, operation: operation);
+      if (!mounted) return;
       _snack('Аккаунт ${account.displayName} сохранён, запускаю Roblox');
-      await _c.launch(account, placeId: _placeIdOrWarn());
+      await _c.launch(account, placeId: _placeIdOrWarn(), operation: operation);
     } catch (e) {
-      _snack('$e');
+      if (mounted) _snack(_errorMessage(e));
     }
   }
 
@@ -83,7 +106,7 @@ class _HomePageState extends State<HomePage> {
     try {
       await _c.launch(account, placeId: _placeIdOrWarn());
     } catch (e) {
-      _snack('${account.displayName}: $e');
+      if (mounted) _snack('${account.displayName}: ${_errorMessage(e)}');
     }
   }
 
@@ -98,14 +121,28 @@ class _HomePageState extends State<HomePage> {
     } else {
       _snack(
         errors.entries
-            .map((e) => '${e.key.displayName}: ${e.value}')
+            .map((e) => '${e.key.displayName}: ${_errorMessage(e.value)}')
             .join('\n'),
       );
     }
   }
 
+  String _errorMessage(Object error) => switch (error) {
+    RobloxApiException() => error.userMessage,
+    AccountStorageException() ||
+    AccountSessionChangedException() ||
+    RobloxNotFoundException() ||
+    AlreadyRunningException() => error.toString(),
+    _ => 'Не удалось выполнить операцию. Подробности в разделе «Диагностика».',
+  };
+
   Future<void> _closeOtherClients() async {
-    await _c.closeOtherClients();
+    try {
+      await _c.closeOtherClients();
+    } catch (_) {
+      if (mounted) _snack('Не удалось закрыть другие клиенты Roblox.');
+      return;
+    }
     if (!mounted) return;
     if (_c.multiInstance == MultiInstanceStatus.robloxAlreadyRunning) {
       _snack(
@@ -139,8 +176,12 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (ok == true) {
-      _selected.remove(account.userId);
-      await _c.remove(account);
+      try {
+        await _c.remove(account);
+        if (mounted) setState(() => _selected.remove(account.userId));
+      } catch (error) {
+        if (mounted) _snack(_errorMessage(error));
+      }
     }
   }
 
@@ -200,7 +241,14 @@ class _HomePageState extends State<HomePage> {
               const SizedBox(width: 8),
             ],
           ),
-          body: !_c.loaded
+          body: _c.initializationFailed
+              ? Center(
+                  child: FilledButton(
+                    onPressed: _c.init,
+                    child: const Text('Повторить загрузку приложения'),
+                  ),
+                )
+              : !_c.loaded
               ? const Center(child: CircularProgressIndicator())
               : Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -216,6 +264,11 @@ class _HomePageState extends State<HomePage> {
                         ),
                       ),
                     ),
+                    if (_showMetrics)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                        child: _ResourceSummary(metrics: _metrics),
+                      ),
                     if (antiAfkOn)
                       _AntiAfkStatus(
                         nextRunAt: _c.antiAfk.nextRunAt!,
@@ -416,6 +469,22 @@ class _HomePageState extends State<HomePage> {
               onLaunch: () => _launch(account),
               onRelogin: _loginAndLaunch,
               onRemove: () => _confirmRemove(account),
+              windowUsage: !_showMetrics || _c.runningPid(account) == null
+                  ? null
+                  : ValueListenableBuilder<RobloxMetrics?>(
+                      valueListenable: _metrics,
+                      builder: (context, snapshot, _) {
+                        final usage = snapshot?.windows[_c.runningPid(account)];
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: _ResourceBars(
+                            cpuPercent: usage?.cpuPercent,
+                            memoryBytes: usage?.memoryBytes,
+                            totalBytes: snapshot?.totalBytes,
+                          ),
+                        );
+                      },
+                    ),
               macro: macrosOn && _c.isRunning(account)
                   ? _MacroPicker(
                       macros: _c.macros,
@@ -436,6 +505,136 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
+String _decimal(double value) => value.toStringAsFixed(1).replaceAll('.', ',');
+
+String _cpuText(double? percent) =>
+    percent == null ? '—' : '${_decimal(percent)}%';
+
+String _memoryText(int? bytes) {
+  if (bytes == null) return '—';
+  const mib = 1024 * 1024;
+  return bytes >= 1024 * mib
+      ? '${_decimal(bytes / (1024 * mib))} ГиБ'
+      : '${(bytes / mib).round()} МиБ';
+}
+
+class _ResourceBars extends StatelessWidget {
+  const _ResourceBars({
+    required this.cpuPercent,
+    required this.memoryBytes,
+    required this.totalBytes,
+    this.showMemoryTotal = false,
+  });
+
+  final double? cpuPercent;
+  final int? memoryBytes;
+  final int? totalBytes;
+  final bool showMemoryTotal;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final cpu = cpuPercent;
+    final total = totalBytes;
+    final memory = memoryBytes;
+    final memoryFraction = memory != null && total != null && total > 0
+        ? memory / total
+        : null;
+
+    Widget bar(String label, double? fraction, Color color) => Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: theme.textTheme.bodySmall),
+          const SizedBox(height: 3),
+          ExcludeSemantics(
+            child: LinearProgressIndicator(
+              value: (fraction ?? 0.0).clamp(0.0, 1.0),
+              color: color,
+              backgroundColor: colors.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(4),
+              minHeight: 5,
+              trackGap: 0,
+              stopIndicatorRadius: 0,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        bar(
+          'ЦП ${_cpuText(cpu)}',
+          cpu == null ? null : cpu / 100,
+          colors.primary,
+        ),
+        const SizedBox(width: 12),
+        bar(
+          'ОЗУ ${_memoryText(memory)}'
+          '${showMemoryTotal && total != null ? ' из ${_memoryText(total)}' : ''}',
+          memoryFraction,
+          colors.tertiary,
+        ),
+      ],
+    );
+  }
+}
+
+class _ResourceSummary extends StatelessWidget {
+  const _ResourceSummary({required this.metrics});
+
+  final RobloxMetricsMonitor metrics;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final style = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    return ValueListenableBuilder<RobloxMetrics?>(
+      valueListenable: metrics,
+      builder: (context, snapshot, _) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Свободно в Windows', style: style),
+            _ResourceBars(
+              cpuPercent: snapshot?.freeCpuPercent,
+              memoryBytes: snapshot?.availableBytes,
+              totalBytes: snapshot?.totalBytes,
+              showMemoryTotal: true,
+            ),
+            if (snapshot != null && snapshot.windows.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text('В среднем на окно Roblox', style: style),
+              _ResourceBars(
+                cpuPercent: snapshot.averageWindow.cpuPercent,
+                memoryBytes: snapshot.averageWindow.memoryBytes,
+                totalBytes: snapshot.totalBytes,
+              ),
+            ],
+            const SizedBox(height: 6),
+            Tooltip(
+              message:
+                  'Доступное число включает уже запущенные окна. '
+                  'После замера окна Roblox число рассчитывается по ЦП и ОЗУ с запасом. '
+                  'На плавность также влияют игра и видеокарта.',
+              child: Text(
+                'Запущено из доступных окон: ${snapshot?.runningWindows ?? '—'}/'
+                '${snapshot?.windowCapacity ?? '—'}',
+                style: style,
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
 class _AccountCard extends StatelessWidget {
   const _AccountCard({
     required this.account,
@@ -446,6 +645,7 @@ class _AccountCard extends StatelessWidget {
     required this.onLaunch,
     required this.onRelogin,
     required this.onRemove,
+    this.windowUsage,
     this.macro,
   });
 
@@ -459,6 +659,7 @@ class _AccountCard extends StatelessWidget {
   final VoidCallback onLaunch;
   final VoidCallback onRelogin;
   final VoidCallback onRemove;
+  final Widget? windowUsage;
 
   /// Выбор макроса под строкой аккаунта.
   final Widget? macro;
@@ -549,6 +750,7 @@ class _AccountCard extends StatelessWidget {
                           ),
                           overflow: TextOverflow.ellipsis,
                         ),
+                        ?windowUsage,
                       ],
                     ),
                   ),

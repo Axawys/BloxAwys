@@ -10,6 +10,8 @@ import '../models/settings.dart';
 /// (на Windows — `%APPDATA%\com.axawys\bloxawys`). Секретов в настройках нет,
 /// поэтому они не шифруются.
 class SettingsStore {
+  Future<void> _pendingSave = Future.value();
+
   Future<File> _file() async => File(
     p.join((await getApplicationSupportDirectory()).path, 'settings.json'),
   );
@@ -29,9 +31,16 @@ class SettingsStore {
     }
   }
 
-  Future<void> save(AppSettings settings) async {
-    final file = await _file();
-    await file.parent.create(recursive: true);
-    await file.writeAsString(jsonEncode(settings.toJson()));
+  Future<void> save(AppSettings settings) {
+    final save = _pendingSave.then((_) async {
+      final file = await _file();
+      await file.parent.create(recursive: true);
+      await file.writeAsString(jsonEncode(settings.toJson()));
+    });
+    _pendingSave = save.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return save;
   }
 }

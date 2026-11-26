@@ -7,6 +7,7 @@ import 'models/macro.dart';
 import 'models/settings.dart';
 import 'services/account_store.dart';
 import 'services/anti_afk.dart';
+import 'services/logger.dart';
 import 'services/macro_player.dart';
 import 'services/macro_recorder.dart';
 import 'services/macro_store.dart';
@@ -29,8 +30,10 @@ class AppController extends ChangeNotifier {
     MacroStore? macroStore,
     MacroRecorder? recorder,
     MacroPlayer? player,
+    AppLogger? logger,
   }) : _store = store ?? AccountStore(),
-       _api = api ?? RobloxApi(),
+       _api = api ?? RobloxApi(null, logger),
+       log = logger ?? AppLogger.instance,
        _launcher = launcher ?? RobloxLauncher(),
        _instances = instances ?? MultiInstance(),
        _windows = windows ?? RobloxWindows(),
@@ -50,6 +53,7 @@ class AppController extends ChangeNotifier {
   }
 
   final AccountStore _store;
+  final AppLogger log;
   final RobloxApi _api;
   final RobloxLauncher _launcher;
   final MultiInstance _instances;
@@ -65,9 +69,13 @@ class AppController extends ChangeNotifier {
   /// Какой макрос выбран для окна аккаунта.
   final Map<int, MacroChoice> _macroChoices = {};
 
-  List<Account> accounts = [];
+  List<Account> _accounts = const [];
+  List<Account> get accounts => _accounts;
+  Future<void> _accountWrites = Future.value();
+  final _sessionRevision = <int, Object>{};
   final Set<int> launching = {};
   bool loaded = false;
+  bool initializationFailed = false;
   MultiInstanceStatus multiInstance = MultiInstanceStatus.unsupported;
   bool closingRoblox = false;
   AppSettings settings = const AppSettings();
@@ -81,6 +89,8 @@ class AppController extends ChangeNotifier {
   /// Окно Roblox этого аккаунта открыто.
   bool isRunning(Account account) => _running.containsKey(account.userId);
 
+  int? runningPid(Account account) => _running[account.userId];
+
   bool get anyRunning => _running.isNotEmpty;
 
   /// Аккаунты с открытым окном Roblox, в порядке списка.
@@ -88,15 +98,40 @@ class AppController extends ChangeNotifier {
       accounts.where((a) => _running.containsKey(a.userId)).toList();
 
   Future<void> init() async {
-    multiInstance = _instances.enable();
-    settings = await _settingsStore.load();
-    antiAfk.apply(settings.antiAfk);
-    macros = await _macroStore.load();
-    accounts = await _store.load();
-    loaded = true;
+    initializationFailed = false;
     notifyListeners();
-    _refreshAvatars();
+    log.record(LogLevel.info, LogComponent.app, LogEvent.started);
+    try {
+      multiInstance = _instances.enable();
+      _logMultiInstance();
+      settings = await _settingsStore.load();
+      log.extended = settings.extendedLogging;
+      antiAfk.apply(settings.antiAfk);
+      macros = await _macroStore.load();
+      _accounts = List.unmodifiable(await _store.load());
+      for (final account in accounts) {
+        _sessionRevision[account.userId] = Object();
+      }
+      loaded = true;
+      log.record(LogLevel.info, LogComponent.app, LogEvent.ready);
+    } catch (error) {
+      initializationFailed = true;
+      log.record(LogLevel.error, LogComponent.app, LogEvent.failed, {
+        'exception': DiagnosticSanitizer.exceptionKind(error),
+      });
+    }
+    notifyListeners();
+    if (loaded) unawaited(_refreshAvatars());
   }
+
+  void _logMultiInstance() => log.record(
+    multiInstance == MultiInstanceStatus.enabled
+        ? LogLevel.info
+        : LogLevel.warning,
+    LogComponent.multiInstance,
+    LogEvent.status,
+    {'status': multiInstance.name},
+  );
 
   /// Закрывает Roblox, открытый до клиента (например, из автозагрузки),
   /// чтобы заработали несколько окон.
@@ -105,6 +140,12 @@ class AppController extends ChangeNotifier {
     notifyListeners();
     try {
       multiInstance = await _instances.closeRobloxAndEnable();
+      _logMultiInstance();
+    } catch (error) {
+      log.record(LogLevel.error, LogComponent.multiInstance, LogEvent.failed, {
+        'exception': DiagnosticSanitizer.exceptionKind(error),
+      });
+      rethrow;
     } finally {
       closingRoblox = false;
       notifyListeners();
@@ -112,10 +153,27 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> updateSettings(AppSettings value) async {
+    final loggingChanged = value.extendedLogging != settings.extendedLogging;
     settings = value;
+    log.extended = value.extendedLogging;
     antiAfk.apply(value.antiAfk);
     notifyListeners();
-    await _settingsStore.save(value);
+    try {
+      await _settingsStore.save(value);
+      if (loggingChanged) {
+        log.record(
+          LogLevel.info,
+          LogComponent.diagnostics,
+          LogEvent.settingsChanged,
+          {'extended': value.extendedLogging},
+        );
+      }
+    } catch (error) {
+      log.record(LogLevel.error, LogComponent.app, LogEvent.failed, {
+        'exception': DiagnosticSanitizer.exceptionKind(error),
+      });
+      if (loggingChanged) rethrow;
+    }
   }
 
   void recheckRoblox() {
@@ -129,20 +187,24 @@ class AppController extends ChangeNotifier {
         accounts.map((a) => a.userId).toList(),
       );
       if (urls.isEmpty) return;
-      accounts = [
-        for (final a in accounts) a.copyWith(avatarUrl: urls[a.userId]),
-      ];
-      notifyListeners();
-      await _store.save(accounts);
-    } catch (_) {
-      // Аватары не критичны: без сети просто останутся старые.
+      await _mutateAccounts(
+        () => [for (final a in accounts) a.copyWith(avatarUrl: urls[a.userId])],
+      );
+    } catch (error) {
+      log.record(LogLevel.debug, LogComponent.accounts, LogEvent.failed, {
+        'exception': DiagnosticSanitizer.exceptionKind(error),
+      });
     }
   }
 
   /// Сохраняет аккаунт по cookie из окна входа. Если такой аккаунт уже есть,
   /// обновляет его cookie (повторный вход).
-  Future<Account> addFromCookie(String cookie) async {
-    final user = await _api.getAuthenticatedUser(cookie);
+  Future<Account> addFromCookie(String cookie, {String? operation}) async {
+    final operationId = operation ?? AppLogger.newOperation();
+    final user = await _api.getAuthenticatedUser(
+      cookie,
+      operation: operationId,
+    );
     final avatars = await _api
         .getHeadshots([user.id])
         .catchError((_) => <int, String>{});
@@ -150,18 +212,31 @@ class AppController extends ChangeNotifier {
       userId: user.id,
       username: user.name,
       displayName: user.displayName,
-      cookie: cookie,
+      cookie: user.rotatedCookie ?? cookie,
       avatarUrl: avatars[user.id],
     );
-    final index = accounts.indexWhere((a) => a.userId == user.id);
-    accounts = [...accounts];
-    if (index >= 0) {
-      accounts[index] = account;
-    } else {
-      accounts.add(account);
-    }
-    notifyListeners();
-    await _store.save(accounts);
+    await _mutateAccounts(
+      () {
+        final index = accounts.indexWhere((a) => a.userId == user.id);
+        final next = [...accounts];
+        if (index >= 0) {
+          next[index] = account;
+        } else {
+          next.add(account);
+        }
+        return next;
+      },
+      afterSave: () {
+        final existed = _sessionRevision.containsKey(user.id);
+        _sessionRevision[user.id] = Object();
+        log.record(
+          LogLevel.info,
+          LogComponent.accounts,
+          existed ? LogEvent.accountUpdated : LogEvent.accountAdded,
+          {'account': log.accountAlias(user.id), 'operation': operationId},
+        );
+      },
+    );
     return account;
   }
 
@@ -254,44 +329,120 @@ class AppController extends ChangeNotifier {
   void stopMacros() => macroPlayer.stop();
 
   Future<void> remove(Account account) async {
-    accounts = accounts.where((a) => a.userId != account.userId).toList();
-    notifyListeners();
-    await _store.save(accounts);
+    await _mutateAccounts(
+      () => accounts.where((a) => a.userId != account.userId).toList(),
+      afterSave: () {
+        _sessionRevision.remove(account.userId);
+        log.record(
+          LogLevel.info,
+          LogComponent.accounts,
+          LogEvent.accountRemoved,
+          {'account': log.accountAlias(account.userId)},
+        );
+      },
+    );
   }
 
   /// Запускает Roblox под аккаунтом. Если окно этого аккаунта уже открыто
   /// или запускается, бросает [AlreadyRunningException].
-  Future<void> launch(Account account, {int? placeId}) async {
+  Future<void> launch(
+    Account account, {
+    int? placeId,
+    String? operation,
+  }) async {
     if (isRunning(account) || launching.contains(account.userId)) {
       throw AlreadyRunningException();
     }
-    launching.add(account.userId);
+    final id = account.userId;
+    final operationId = operation ?? AppLogger.newOperation();
+    final fields = {'account': log.accountAlias(id), 'operation': operationId};
+    final revision = _sessionRevision[id];
+    Account current() {
+      final saved = accounts.where((item) => item.userId == id).firstOrNull;
+      if (saved == null || _sessionRevision[id] != revision) {
+        throw const AccountSessionChangedException();
+      }
+      return saved;
+    }
+
+    launching.add(id);
     notifyListeners();
+    log.record(
+      LogLevel.info,
+      LogComponent.launcher,
+      LogEvent.launchStarted,
+      fields,
+    );
     try {
       final AuthTicket ticket;
       try {
-        ticket = await _api.getAuthTicket(account.cookie);
+        ticket = await _api.getAuthTicket(
+          current().cookie,
+          accountId: id,
+          operation: operationId,
+          beforeRetry: current,
+          onCookieRotated: (cookie) async {
+            await _mutateAccounts(() {
+              final saved = current();
+              return _replaceAccount(saved.copyWith(cookie: cookie));
+            });
+            log.record(
+              LogLevel.info,
+              LogComponent.accounts,
+              LogEvent.cookieRotated,
+              fields,
+            );
+          },
+        );
       } on RobloxAuthException {
-        await _update(account.userId, (a) => a.copyWith(needsRelogin: true));
+        await _mutateAccounts(() {
+          final saved = current();
+          return saved.needsRelogin
+              ? null
+              : _replaceAccount(saved.copyWith(needsRelogin: true));
+        });
         rethrow;
       }
-      if (ticket.rotatedCookie != null || account.needsRelogin) {
-        await _update(
-          account.userId,
-          (a) => a.copyWith(cookie: ticket.rotatedCookie, needsRelogin: false),
-        );
-      }
+      await _mutateAccounts(() {
+        final saved = current();
+        return saved.needsRelogin
+            ? _replaceAccount(saved.copyWith(needsRelogin: false))
+            : null;
+      });
+      current();
       final pid = await _launcher.launch(
         ticket: ticket.ticket,
         placeId: placeId,
       );
-      _running[account.userId] = pid;
+      _running[id] = pid;
+      log.record(
+        LogLevel.info,
+        LogComponent.launcher,
+        LogEvent.launchSucceeded,
+        fields,
+      );
       _runningWatch ??= Timer.periodic(
         const Duration(seconds: 5),
         (_) => _checkRunning(),
       );
+    } on AccountSessionChangedException {
+      log.record(
+        LogLevel.warning,
+        LogComponent.launcher,
+        LogEvent.sessionChanged,
+        fields,
+      );
+      rethrow;
+    } on RobloxApiException {
+      rethrow; // The API recorded the failure and operation ID.
+    } catch (error) {
+      log.record(LogLevel.error, LogComponent.launcher, LogEvent.failed, {
+        ...fields,
+        'exception': DiagnosticSanitizer.exceptionKind(error),
+      });
+      rethrow;
     } finally {
-      launching.remove(account.userId);
+      launching.remove(id);
       notifyListeners();
     }
   }
@@ -327,11 +478,59 @@ class AppController extends ChangeNotifier {
     if (_running.length != before) notifyListeners();
   }
 
-  Future<void> _update(int userId, Account Function(Account) change) async {
-    accounts = [for (final a in accounts) a.userId == userId ? change(a) : a];
-    notifyListeners();
-    await _store.save(accounts);
+  List<Account> _replaceAccount(Account account) => [
+    for (final item in accounts) item.userId == account.userId ? account : item,
+  ];
+
+  Future<void> _mutateAccounts(
+    List<Account>? Function() change, {
+    void Function()? afterSave,
+  }) {
+    final update = _accountWrites.then((_) async {
+      final next = change();
+      if (next == null) return;
+      try {
+        await _store.save(next);
+      } catch (error) {
+        log.record(LogLevel.error, LogComponent.accounts, LogEvent.failed, {
+          'exception': DiagnosticSanitizer.exceptionKind(error),
+        });
+        throw const AccountStorageException();
+      }
+      _accounts = List.unmodifiable(next);
+      afterSave?.call();
+      notifyListeners();
+    });
+    _accountWrites = update.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return update;
   }
+
+  @override
+  void dispose() {
+    _runningWatch?.cancel();
+    macroRecorder.removeListener(notifyListeners);
+    macroPlayer.removeListener(notifyListeners);
+    antiAfk.dispose();
+    super.dispose();
+  }
+}
+
+class AccountSessionChangedException implements Exception {
+  const AccountSessionChangedException();
+
+  @override
+  String toString() =>
+      'Аккаунт изменился во время запуска. Выберите его снова.';
+}
+
+class AccountStorageException implements Exception {
+  const AccountStorageException();
+
+  @override
+  String toString() => 'Не удалось сохранить аккаунты в защищённом хранилище.';
 }
 
 /// Выбор макроса для окна аккаунта.

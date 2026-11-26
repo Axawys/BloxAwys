@@ -61,6 +61,11 @@ class RobloxWindows {
   /// ID запущенных процессов Roblox.
   List<int> robloxPids() => supported ? win.robloxPlayerPids() : const [];
 
+  /// Один PID на запущенный клиент с главным окном, включая свёрнутые окна.
+  Set<int> windowPids() => supported
+      ? _findWindows().map(pidOf).where((pid) => pid != 0).toSet()
+      : {};
+
   /// Пользователь трогал мышь или клавиатуру за последние [period].
   bool userActiveWithin(Duration period) {
     if (!supported) return false;

@@ -76,6 +76,14 @@ This happens if you click "Log out" inside Roblox, change the password, or end s
 Install Roblox from [roblox.com](https://www.roblox.com/download) and click "Check". A regular install, Bloxstrap and Fishstrap all work.
 </details>
 
+## Updates
+
+The top of **Settings** shows the BloxAwys version. Select **Check for updates**. If a newer stable release is available on GitHub, its version appears next to yours and **Install update** shows the installer size. Selecting it downloads and verifies the file, opens the installer, and closes BloxAwys for the update.
+
+## Diagnostics
+
+In **Settings → Diagnostics**, you can enable verbose logging, open or clear the logs, and save a sanitized ZIP report to Downloads. If you get HTTP 403, sign in to the affected account on roblox.com and complete any security check Roblox requests. You can share the report with the developer yourself. See the [diagnostics guide](docs/diagnostics.md) (in Russian).
+
 ## Technical details
 
 <details>
@@ -112,6 +120,15 @@ Macros are recorded with Raw Input (`lib/services/raw_input.dart`): a hidden mes
    For a release build run `flutter build windows`; the files end up in `build\windows\x64\runner\Release\`.
 
 To run the build on another computer, put `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` next to `bloxawys.exe`, or install the Visual C++ Redistributable there. WebView2 Runtime usually comes with Windows 10 and 11.
+
+Build the installer from the [BloxAwys setup script](packaging/windows/installer.iss) with Inno Setup 6.3 or newer. For example, to package version 2.2.0:
+
+```powershell
+flutter build windows --release --build-name=2.2.0
+ISCC.exe packaging\windows\installer.iss
+```
+
+The output is `build\installer\bloxawys-setup.exe`. Russian is the default installer language and shows an unofficial Russian translation of GPLv3. Selecting English shows the original. Both texts are included. [Russian translation source](https://github.com/mig0/gpl3-ru/tree/ebe8e790491ef9c2b95036a267aa353cdea32d1a)
 
 </details>
 

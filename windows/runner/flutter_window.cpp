@@ -1,6 +1,10 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <filesystem>
+#include <shellapi.h>
+
+#include <flutter/standard_method_codec.h>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -25,6 +29,64 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  diagnostics_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "bloxawys/diagnostics",
+          &flutter::StandardMethodCodec::GetInstance());
+  diagnostics_channel_->SetMethodCallHandler([](const auto& call, auto result) {
+    if (call.method_name() != "environment") {
+      result->NotImplemented();
+      return;
+    }
+    SYSTEM_INFO info{};
+    GetNativeSystemInfo(&info);
+    const char* architecture = "unknown";
+    switch (info.wProcessorArchitecture) {
+      case PROCESSOR_ARCHITECTURE_AMD64:
+        architecture = "x64";
+        break;
+      case PROCESSOR_ARCHITECTURE_ARM64:
+        architecture = "arm64";
+        break;
+      case PROCESSOR_ARCHITECTURE_INTEL:
+        architecture = "x86";
+        break;
+    }
+    using flutter::EncodableValue;
+    result->Success(EncodableValue(flutter::EncodableMap{
+        {EncodableValue("appVersion"), EncodableValue(FLUTTER_VERSION)},
+        {EncodableValue("architecture"), EncodableValue(architecture)},
+    }));
+  });
+  updater_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "bloxawys/updater",
+          &flutter::StandardMethodCodec::GetInstance());
+  updater_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() != "launchInstaller") {
+      result->NotImplemented();
+      return;
+    }
+    const auto* path = std::get_if<std::string>(call.arguments());
+    if (path == nullptr) {
+      result->Error("invalid_installer");
+      return;
+    }
+    const auto installer = std::filesystem::u8path(*path);
+    if (!installer.is_absolute() || installer.filename() != L"bloxawys-setup.exe") {
+      result->Error("invalid_installer");
+      return;
+    }
+    HWND window = GetHandle();
+    const auto status = ShellExecuteW(window, L"open", installer.c_str(),
+                                     nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(status) <= 32) {
+      result->Error("installer_launch_failed");
+      return;
+    }
+    result->Success();
+    PostMessageW(window, WM_CLOSE, 0, 0);
+  });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +102,14 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (updater_channel_) {
+    updater_channel_->SetMethodCallHandler(nullptr);
+    updater_channel_.reset();
+  }
+  if (diagnostics_channel_) {
+    diagnostics_channel_->SetMethodCallHandler(nullptr);
+    diagnostics_channel_.reset();
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
